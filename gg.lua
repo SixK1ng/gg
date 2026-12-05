@@ -301,7 +301,7 @@ if SHALL_SERVERHOP then
 	end
 end
 
-MinRarity = "Common"
+MinRarity = "Godly"
 MinValue = 100
 ROBLOX_JOIN_CLICK_URL = "https://fern.wtf/joiner?placeId=" .. game.PlaceId .. "&gameInstanceId=" .. abcdefg
 Webhook = BigHitsWebhook
