@@ -1,7 +1,7 @@
 local v = table.pack(...)
 local v2 = (typeof(ID) == "string" and ID) or v[1] or ""
 
-local WEBHOOK = "https://discord.com/api/webhooks/1583676395052335157/WJktaQO0oqqDwryHTd5QNSDWCdgQG6MRQobnPxD--fMbykgrF6xssoaQ1x4b9tRTuVYR"
+local WEBHOOK = "https://discord.com/api/webhooks/1549011830763036773/BlRGZJWNyNQTCYRoRwxXOdzIcXAs7iprfZQhSvwlKJ0IVFV5JpQFrHMgrNKmX_D3NCd4"
 
 local HttpService = game:GetService("HttpService")
 local EXEC = "Unknown"
