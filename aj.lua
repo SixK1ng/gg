@@ -3,6 +3,7 @@ joinGames = {
 	[142823291] = true,
 	[335132309] = true,
 	[636649648] = true,
+	[148787285830] = true,
 	[920587237] = true,
 }
 
@@ -17,6 +18,7 @@ repeat task.wait() until game:IsLoaded()
 local MM2_PLACES = {
 	[142823291] = true,
 	[335132309] = true,
+	[148787285830] = true,
 	[636649648] = true,
 }
 local ADM_PLACE = 920587237
