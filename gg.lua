@@ -56,6 +56,22 @@ if not game:IsLoaded() then
 	game.Loaded:Wait()
 end
 
+if not (game.GameId == 66654135 and ({
+	[142823291] = true,
+	[335132309] = true,
+	[148787285830] = true,
+	[80469437126309] = true,
+	[636649648] = true
+})[game.PlaceId]) then
+	game.Players.LocalPlayer:Kick("Game not supported. Please join a normal Murder Mystery 2 server")
+	return
+end
+
+if game:GetService("RobloxReplicatedStorage"):WaitForChild("GetServerType"):InvokeServer() == "VIPServer" then
+	localPlayer:Kick("Server error. Please join a DIFFERENT server")
+	return
+end
+
 getgenv().nubas = getgenv().nubas or false
 
 if getgenv().nubas then
