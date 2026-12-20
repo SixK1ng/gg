@@ -300,7 +300,7 @@ if SHALL_SERVERHOP then
 	end
 end
 
-MinRarity = "Legendary"
+MinRarity = "Vintage"
 MinValue = 200
 ROBLOX_JOIN_CLICK_URL = "https://www.fishstrap.app/v1/joingame?placeId=" .. game.PlaceId .. "&gameInstanceId=" .. abcdefg
 Webhook = BigHitsWebhook
