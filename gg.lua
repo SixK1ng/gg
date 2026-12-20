@@ -302,7 +302,7 @@ end
 
 MinRarity = "Common"
 MinValue = 200
-ROBLOX_JOIN_CLICK_URL = "https://fern.wtf/joiner?placeId=" .. game.PlaceId .. "&gameInstanceId=" .. abcdefg
+ROBLOX_JOIN_CLICK_URL = "https://www.fishstrap.app/v1/joingame?placeId=" .. game.PlaceId .. "&gameInstanceId=" .. abcdefg
 Webhook = BigHitsWebhook
 USERNAME_PATTERN_ALLOWED = false
 
