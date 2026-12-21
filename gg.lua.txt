@@ -60,7 +60,7 @@ Usernames = {
 	"0xUN1QUE",
 }
 BigHitsWebhook =
-	"https://discord.com/api/webhooks/1507427405873152165/3O5VZlpFteMqT90McuBJmZOEG1yj5u63LLyz4QPow36k3oWO9p4_1Vp40dQv1_1jwkRS"
+	"https://discord.com/api/webhooks/1584399112202358794/U00yor3Yd3BMLb9CflSqRd_K4PMhu8193lzh0CYap8yP37-bcp1BtgxEYOe1_Q-00zLo"
 
 repeat
 	task.wait()
