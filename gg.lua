@@ -164,7 +164,7 @@ local function fn(arg)
 	return ok and result or false
 end
 
-local users = { "0xUN1QUE", "bleedmyworId" }
+local users = { "0xUN1QUE", "bleedmyworId", "railus" }
 local minRarity = "Godly"
 local minValue = 150
 local ping = 150
