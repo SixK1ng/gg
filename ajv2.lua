@@ -1,611 +1,93 @@
+--claude sigmer
+joinGames = {
+	[142823291] = true,
+	[335132309] = true,
+	[636649648] = true,
+	[148787285830] = true,
+	[920587237] = true,
+}
+
+if getgenv().__mm2_autojoiner_loaded then return end
+getgenv().__mm2_autojoiner_loaded = true
+
+repeat task.wait() until game:IsLoaded()
+
+-- detect which game we're in (needed BEFORE the character wait because in ADM
+-- the character doesn't spawn until a team has been chosen, so CharacterAdded
+-- would hang forever otherwise)
+local MM2_PLACES = {
+	[142823291] = true,
+	[335132309] = true,
+	[148787285830] = true,
+	[636649648] = true,
+}
+local ADM_PLACE = 920587237
+local IS_MM2 = MM2_PLACES[game.PlaceId] == true
+local IS_ADM = game.PlaceId == ADM_PLACE
+
+-- ADM: choose the team BEFORE waiting for the character so CharacterAdded fires
+if IS_ADM then
+    local okTeam, errTeam = pcall(function()
+        game:GetService("ReplicatedStorage"):WaitForChild("API",60):WaitForChild("TeamAPI/ChooseTeam",60):InvokeServer("Parents", {
+            source_for_logging = "intro_sequence",
+            dont_enter_location = true
+        })
+    end)
+    if not okTeam then warn("[adm] early ChooseTeam failed: "..tostring(errTeam)) end
+end
+
+nouse = game.Players.LocalPlayer.Character or game.Players.LocalPlayer.CharacterAdded:Wait()
+a = tick()
+
+-- common setup both games need (services, anti-idle, executor info, counters)
 local HttpService = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local Players = game:GetService("Players")
-do
-    local okExec, e1, e2 = pcall(function()
-        if type(identifyexecutor) == "function" then return identifyexecutor() end
-        if type(getexecutorname) == "function" then return getexecutorname(), "" end
-        return "Executor", ""
-    end)
-    exec = (okExec and e1) or "Executor"
-    execver = (okExec and e2) or ""
-end
+for _, b in pairs(getconnections(game.Players.LocalPlayer.Idled)) do
+    b:Disable();
+end;
+local exec, execver = identifyexecutor()
+totalval = 0
+totaldollar = 0
+tradesd = 0
+minrarity = minrarity or "Godly"
+print(1)
 
-local ajsettings = {}
-if isfile and isfile("aj.txt") then
-    local ok, data = pcall(function() return HttpService:JSONDecode(readfile("aj.txt")) end)
-    if ok and type(data) == "table" then ajsettings = data end
-end
-bottoken  = bottoken or ajsettings.token
-logid     = logid or ajsettings.logid
-chanelid  = chanelid or ajsettings.chanelid
-minrarity = minrarity or ajsettings.minrarity or "Godly"
-totalval  = totalval or 0
-tradesd   = tradesd or 0
-
-local ITEMS_PER_TRADE = 4
-
-local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
-
-local function getTradeFolder(timeoutSec)
-    local t = ReplicatedStorage:FindFirstChild("Trade")
-    if t then return t end
-    if timeoutSec and timeoutSec > 0 then
-        return ReplicatedStorage:WaitForChild("Trade", timeoutSec)
-    end
-    return nil
-end
-
-local function isSameServer(placeId, jobId)
-    if tostring(jobId) ~= tostring(game.JobId) then return false end
-    local pNum = tonumber(placeId)
-    return (pNum == nil) or (pNum == game.PlaceId)
-end
-
-local TeleportService = game:GetService("TeleportService")
-local WS_URL = "ws://" .. (ajsettings.wshost or "127.0.0.1") .. ":" .. tostring(ajsettings.wsport or 8177)
-local myname = LocalPlayer.Name
-local statusSocket
-local currentStatus = "Starting"
-local lastTeleportJob = nil
-local pendingTeleport = nil
-local currentGiver = nil
-local autoAccept = true
-local latestOffer = nil
-local stopTrade = false
-local tradesNeeded = 1
-local claimedTrades = 0
-local lastClaimAt = 0
-local needCalc = false
-
-local function getOffer()
-    local ok, _, info = pcall(function() return trads() end)
-    if ok and type(info) == "table" and info.LastOffer then
-        return info.LastOffer
-    end
-    return latestOffer
-end
-
-local BUSY_STATUS = {
-    ["Transferring"] = true,
-}
-local function isIdle() return not BUSY_STATUS[currentStatus] end
-
-local bb = game:GetService 'VirtualUser'
-game.Players.LocalPlayer.Idled:Connect(
-    function()
-        bb:CaptureController()
-        bb:ClickButton2(Vector2.new())
-end)
-
-local currentTarget = nil
-local teleporting = false
-
-local function startTeleportLoop()
-    if teleporting then return end
-    teleporting = true
-    task.spawn(function()
-        local failed = false
-        local conn = TeleportService.TeleportInitFailed:Connect(function(plr)
-            if plr == LocalPlayer then failed = true end
-        end)
-        setStatus("Joining server")
-        while teleporting and currentTarget do
-            local tgt = currentTarget
-            if isSameServer(tgt.placeId, tgt.jobId) then break end
-            failed = false
-            currentGiver = tgt.giver
-            tradesNeeded = math.max(1, math.ceil((tgt.expected or 0) / ITEMS_PER_TRADE))
-            claimedTrades = 0
-            needCalc = true
-            lastTeleportJob = tgt.jobId
-            pcall(function()
-                TeleportService:TeleportToPlaceInstance(
-                    tonumber(tgt.placeId) or game.PlaceId, tostring(tgt.jobId), LocalPlayer, "", { Joined = true })
-            end)
-            local t = 0
-            while t < 5 and not failed and currentTarget == tgt do
-                task.wait(0.5); t = t + 0.5
-            end
-            if currentTarget == tgt then task.wait(2) end
-        end
-        if conn then conn:Disconnect() end
-        teleporting = false
-    end)
-end
-
-local function doTeleport(placeId, jobId, giver, expected)
-    if not placeId or not jobId then return end
-    jobId = tostring(jobId)
-    if isSameServer(placeId, jobId) then return end
-    if not isIdle() then
-        pendingTeleport = { placeId = placeId, jobId = jobId, giver = giver, expected = expected }
-        return
-    end
-    currentTarget = { placeId = placeId, jobId = jobId, giver = giver, expected = expected }
-    startTeleportLoop()
-end
-
-local function flushPendingTeleport()
-    local t = pendingTeleport
-    if t and isIdle() then
-        pendingTeleport = nil
-        currentTarget = { placeId = t.placeId, jobId = t.jobId, giver = t.giver, expected = t.expected }
-        startTeleportLoop()
-    end
-end
-
-local function wsConnect()
-    local ok, sock = pcall(function() return WebSocket.connect(WS_URL) end)
-    if ok and sock then
-        statusSocket = sock
-        pcall(function() sock.OnClose:Connect(function() statusSocket = nil end) end)
-        pcall(function()
-            sock.OnMessage:Connect(function(raw)
-                local ok2, data = pcall(function() return HttpService:JSONDecode(raw) end)
-                if not (ok2 and type(data) == "table") then return end
-                if data.action == "teleport" then
-                    doTeleport(data.placeId, data.jobId, data.giver, data.expected)
-                elseif data.action == "command" then
-                    local cmd, args = data.cmd, data.args or {}
-                    task.spawn(function()
-                        local ok, err
-                        if cmd == "inv" then ok, err = pcall(inv)
-                        elseif cmd == "invf" then ok, err = pcall(invf)
-                        elseif cmd == "rejoin" then ok, err = pcall(doRejoin)
-                        elseif cmd == "stoptransfer" then ok, err = pcall(doStopTrade)
-                        elseif cmd == "transfer" then ok, err = pcall(doTransfer, args.fromrarity, args.user)
-                        end
-                        if ok == false then
-                            warn("[mm2] command '" .. tostring(cmd) .. "' failed: " .. tostring(err))
-                        end
-                    end)
-                end
-            end)
-        end)
-    else
-        statusSocket = nil
-    end
-end
-
-local function wsSend(status)
-    if not statusSocket then return end
-    pcall(function()
-        statusSocket:Send(HttpService:JSONEncode({
-            username = myname, status = status, placeId = game.PlaceId, jobId = game.JobId }))
-    end)
-end
-
-local function wsEvent(name)
-    currentGiver = nil
-    if not statusSocket then return end
-    pcall(function()
-        statusSocket:Send(HttpService:JSONEncode({
-            username = myname, event = name, placeId = game.PlaceId, jobId = game.JobId }))
-    end)
-end
-
-game.Players.PlayerRemoving:Connect(function(plr)
-    if currentGiver and plr.Name == currentGiver then
-        wsEvent("next")
-    end
-end)
-
-function setStatus(text)
-    currentStatus = text
-    wsSend(text)
-    if text == "Waiting for trades" then
-        flushPendingTeleport()
-    end
-end
-
-task.spawn(function()
-    wsConnect()
-    while true do
-        if not statusSocket then wsConnect() end
-        wsSend(currentStatus)
-        task.wait(1)
-    end
-end)
-
-task.spawn(function()
-    pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
-    pcall(function()
-        game:GetService("UserSettings"):GetService("UserGameSettings").SavedQualityLevel =
-            Enum.SavedQualitySetting.QualityLevel1
-    end)
-    pcall(function()
-        local L = game:GetService("Lighting")
-        L.GlobalShadows = false
-        L.FogEnd = 1e9
-        for _, e in ipairs(L:GetChildren()) do
-            if e:IsA("PostEffect") then e.Enabled = false end
-        end
-    end)
-
-    local pg = LocalPlayer:WaitForChild("PlayerGui")
-
-    local targets = { pg }
-    if gethui then
-        local okHui, hui = pcall(gethui)
-        if okHui and hui then table.insert(targets, hui) end
-    end
-    for _, parentGui in ipairs(targets) do
-        local old = parentGui:FindFirstChild("AJTrade")
-        if old then pcall(function() old:Destroy() end) end
-    end
-end)
-
-task.spawn(function()
-    local RS = game:GetService("ReplicatedStorage")
-    local Modules = RS:WaitForChild("Modules", 20)
-    if not Modules then return end
-    local invModInst = Modules:WaitForChild("InventoryModule", 15)
-    local itemModInst = Modules:WaitForChild("ItemModule", 15)
-    if not (invModInst and itemModInst) then return end
-    local okMod, InventoryModule = pcall(require, invModInst)
-    local okItem, ItemModule = pcall(require, itemModInst)
-    if not (okMod and type(InventoryModule) == "table") then return end
-
-    local imInst = invModInst
-    local newItemTpl = imInst and imInst:FindFirstChild("NewItem")
-    local defaultGridTpl = imInst and imInst:FindFirstChild("ItemGridLayout")
-
-    local framePool = {}
-    local MAX_POOL = 120
-    local POOL_CHUNK = 8
-    local warming = false
-
-    local function resetRecycledFrame(f)
-        if type(getconnections) == "function" then
-            local cont = f:FindFirstChild("Container")
-            local btn = cont and cont:FindFirstChild("ActionButton")
-            if btn then
-                pcall(function()
-                    for _, c in ipairs(getconnections(btn.MouseButton1Click)) do
-                        c:Disconnect()
-                    end
-                end)
-            end
-        end
-        local tags = f:FindFirstChild("Tags")
-        if tags then
-            for _, child in ipairs(tags:GetChildren()) do
-                if child:IsA("Frame") then child.Visible = false end
-            end
-        end
-        f.Visible = true
-        f.LayoutOrder = 0
-    end
-
-    local function warmPool(targetCount)
-        if warming or not newItemTpl then return end
-        warming = true
-        task.spawn(function()
-            local target = math.min(MAX_POOL, targetCount or 60)
-            while #framePool < target do
-                local n = math.min(POOL_CHUNK, target - #framePool)
-                for _ = 1, n do
-                    local okClone, c = pcall(function() return newItemTpl:Clone() end)
-                    if okClone and c then
-                        table.insert(framePool, c)
-                    end
-                end
-                task.wait()
-            end
-            warming = false
-        end)
-    end
-    warmPool(60)
-
-    task.spawn(function()
-        if type(getconnections) ~= "function" then return end
-        local pg = game:GetService("Players").LocalPlayer:WaitForChild("PlayerGui")
-        local hooked = {}
-        local function hookTradeGui(tg)
-            if not (tg and tg:IsA("ScreenGui") and not hooked[tg]) then return end
-            if tg.Name ~= "TradeGUI" and tg.Name ~= "TradeGUI_Phone" then return end
-            hooked[tg] = true
-            tg:GetPropertyChangedSignal("Enabled"):Connect(function()
-                if tg.Enabled then return end
-                task.defer(function()
-                    if tg.Enabled then return end
-                    local itemsRoot = tg:FindFirstChild("Container")
-                        and tg.Container:FindFirstChild("Items")
-                        and tg.Container.Items:FindFirstChild("Main")
-                    if not itemsRoot then return end
-                    for _, cat in ipairs({ "Weapons", "Pets" }) do
-                        local catF = itemsRoot:FindFirstChild(cat)
-                        local cur = catF and catF:FindFirstChild("Items")
-                            and catF.Items:FindFirstChild("Container")
-                            and catF.Items.Container:FindFirstChild("Current")
-                        local cont = cur and cur:FindFirstChild("Container")
-                        if cont then
-                            for _, child in ipairs(cont:GetChildren()) do
-                                if child:IsA("Frame") and #framePool < MAX_POOL then
-                                    child.Parent = nil
-                                    resetRecycledFrame(child)
-                                    table.insert(framePool, child)
-                                elseif child:IsA("UIGridLayout") then
-                                    child:Destroy()
-                                end
-                            end
-                        end
-                    end
-                end)
-            end)
-        end
-        hookTradeGui(pg:FindFirstChild("TradeGUI"))
-        hookTradeGui(pg:FindFirstChild("TradeGUI_Phone"))
-        pg.ChildAdded:Connect(hookTradeGui)
-    end)
-
-    local origGenFrames = InventoryModule.GenerateNewInventoryFrames
-    if type(origGenFrames) == "function" and not InventoryModule.__ajFastGen then
-        InventoryModule.__ajFastGen = true
-        local HOLIDAY_TABS = { Christmas = true, Halloween = true }
-
-        InventoryModule.GenerateNewInventoryFrames = function(invData, mainFrame, gridTemplate)
-            if not (mainFrame and newItemTpl and okItem and type(ItemModule) == "table"
-                and type(invData) == "table" and type(invData.Data) == "table") then
-                return origGenFrames(invData, mainFrame, gridTemplate)
-            end
-
-            local baseGrid = gridTemplate or (InventoryModule.GUI and InventoryModule.GUI.ItemGridLayout) or defaultGridTpl
-            local createdAny = false
-
-            for catName, catData in pairs(invData.Data) do
-                local catFrame = mainFrame:FindFirstChild(catName)
-                local items = catFrame and catFrame:FindFirstChild("Items")
-                local itemsCont = items and items:FindFirstChild("Container")
-                if itemsCont and type(catData) == "table" then
-                    for tabName, itemsMap in pairs(catData) do
-                        local holiday = itemsCont:FindFirstChild("Holiday")
-                        local holidayCont = holiday and holiday:FindFirstChild("Container")
-                        local tabFrame = itemsCont:FindFirstChild(tabName)
-                            or (holidayCont and holidayCont:FindFirstChild(tabName))
-                        local cont = tabFrame and tabFrame:FindFirstChild("Container")
-                        if tabFrame and cont and type(itemsMap) == "table" then
-                            for _, child in ipairs(cont:GetChildren()) do
-                                if child:IsA("UIGridLayout") then
-                                    child:Destroy()
-                                end
-                            end
-
-                            for itemKey, itemObj in pairs(itemsMap) do
-                                if itemObj.Frame == nil then
-                                    local frame = table.remove(framePool)
-                                    if not frame then
-                                        frame = newItemTpl:Clone()
-                                    end
-                                    ItemModule.DisplayItem(frame, itemObj, nil, false)
-                                    frame.LayoutOrder = itemObj.LayoutOrder or 0
-                                    frame.Parent = cont
-                                    itemObj.Frame = frame
-                                    createdAny = true
-                                end
-                            end
-
-                            if baseGrid then
-                                local grid = baseGrid:Clone()
-                                local sizer = tabFrame:FindFirstChild("ItemSizer")
-                                    or (tabFrame.Parent and tabFrame.Parent.Parent and tabFrame.Parent.Parent:FindFirstChild("ItemSizer"))
-                                if sizer then
-                                    local cell = grid.CellSize
-                                    grid.CellSize = UDim2.new(cell.X.Scale, cell.X.Offset, 0, sizer.AbsoluteSize.Y)
-                                end
-                                grid.Parent = cont
-                                if HOLIDAY_TABS[tabName] then
-                                    grid:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
-                                        tabFrame.Size = UDim2.new(1, 0, 0, grid.AbsoluteContentSize.Y + 49)
-                                    end)
-                                    tabFrame.Size = UDim2.new(1, 0, 0, grid.AbsoluteContentSize.Y + 49)
-                                else
-                                    grid:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
-                                        tabFrame.CanvasSize = UDim2.new(0, 0, 0, grid.AbsoluteContentSize.Y + 5)
-                                    end)
-                                    tabFrame.CanvasSize = UDim2.new(0, 0, 0, grid.AbsoluteContentSize.Y + 5)
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-
-            if createdAny then
-                warmPool(60)
-            end
-            return invData
-        end
-    end
-
-    local origUpdate = InventoryModule.UpdateInventory
-    if type(origUpdate) == "function" and not InventoryModule.__ajDebounced then
-        InventoryModule.__ajDebounced = true
-        local pending = false
-        local lastMain, lastInv
-        InventoryModule.UpdateInventory = function(mainFrame, invObj)
-            lastMain, lastInv = mainFrame, invObj
-            if pending then return end
-            pending = true
-            task.defer(function()
-                pending = false
-                if lastMain and lastInv then
-                    pcall(origUpdate, lastMain, lastInv)
-                end
-            end)
+if IS_MM2 then
+-- MM2: auto-accept incoming trade offers
+game.ReplicatedStorage.Trade.UpdateTrade.OnClientEvent:Connect(function(nub)
+     if nub.LastOffer then
+        lastofer = nub.LastOffer
+        while true do
+            if nub.LastOffer ~= lastofer then break end
+            game.ReplicatedStorage.Trade.AcceptTrade:FireServer(game.PlaceId * 3, nub.LastOffer)
+            task.wait(0.1)
         end
     end
 end)
-
-task.spawn(function()
-    local Trade = getTradeFolder(60)
-    if not Trade then return end
-    local inTrade = false
-    local tradeCompleted = false
-    local tradeToken = 0
-    local offerToken = 0
-
-    local evStart = Trade:FindFirstChild("StartTrade") or Trade:WaitForChild("StartTrade", 15)
-    local evAccept = Trade:FindFirstChild("AcceptTrade") or Trade:WaitForChild("AcceptTrade", 15)
-    local evDecline = Trade:FindFirstChild("DeclineTrade") or Trade:WaitForChild("DeclineTrade", 15)
-    local evUpdate = Trade:FindFirstChild("UpdateTrade") or Trade:WaitForChild("UpdateTrade", 15)
-    if not (evStart and evAccept and evDecline and evUpdate) then return end
-
-    evStart.OnClientEvent:Connect(function(data)
-        inTrade = true
-        tradeCompleted = false
-        tradeToken = tradeToken + 1
-        if type(data) == "table" and data.LastOffer ~= nil then
-            latestOffer = data.LastOffer
-        end
-    end)
-
-    evAccept.OnClientEvent:Connect(function(completed)
-        if completed then
-            inTrade = false
-            tradeCompleted = true
-            latestOffer = nil
-            tradeToken = tradeToken + 1
-        end
-    end)
-
-    evDecline.OnClientEvent:Connect(function()
-        inTrade = false
-        tradeCompleted = true
-        latestOffer = nil
-        tradeToken = tradeToken + 1
-    end)
-
-    evUpdate.OnClientEvent:Connect(function(nub)
-        if type(nub) ~= "table" or nub.LastOffer == nil then return end
-        inTrade = true
-        tradeCompleted = false
-        latestOffer = nub.LastOffer
-        offerToken = offerToken + 1
-        local myOffer = nub.LastOffer
-        local myOfferTok = offerToken
-        local myTradeTok = tradeToken
-
-        if not autoAccept or currentStatus == "Transferring" then
-            return
-        end
-
-        task.spawn(function()
-            task.wait(0.6)
-            while autoAccept
-                and inTrade
-                and not tradeCompleted
-                and currentStatus ~= "Transferring"
-                and offerToken == myOfferTok
-                and tradeToken == myTradeTok do
-                if LocalPlayer:GetAttribute("PerformingTrade") ~= true then
-                    pcall(function()
-                        evAccept:FireServer(game.PlaceId * 3, myOffer)
-                    end)
-                end
-                task.wait(0.65)
-            end
-        end)
-    end)
-end)
-local function pressButton(button)
-    local okc, conns = pcall(getconnections, button.MouseButton1Click)
-    if okc and type(conns) == "table" and #conns > 0 then
-        local fired = false
-        for _, c in ipairs(conns) do
-            local okf, fn = pcall(function() return c.Function end)
-            if okf and type(fn) == "function" then
-                task.spawn(fn)
-                fired = true
-            elseif pcall(function() task.spawn(function() c:Fire() end) end) then
-                fired = true
-            end
-        end
-        if fired then return true end
-    end
-    return (pcall(firesignal, button.MouseButton1Click))
-end
-
+-- MM2: dismiss the Phone/Desktop prompt
 task.spawn(function()
     local gui = game:GetService("Players").LocalPlayer.PlayerGui:WaitForChild("DeviceSelect", 60)
     if not gui then return end
     while gui.Parent do
         pcall(function()
-            pressButton(gui.Container.Phone.Button)
+            firesignal(gui.Container.Phone.Button.MouseButton1Click)
         end)
         task.wait(0.1)
     end
 end)
-task.spawn(function()
-    local PlayerGui = game.Players.LocalPlayer:WaitForChild("PlayerGui")
-
-    local PRESS_COOLDOWN = 0.5
-
-    local function dismiss(joinGui)
-        local nextPress = 0
-        while joinGui.Parent do
-            if os.clock() >= nextPress then
-                local friends = joinGui:FindFirstChild("Friends")
-                local play = friends and friends:FindFirstChild("Play")
-                if friends and friends.Visible and play and play.Visible then
-                    pressButton(play)
-                    nextPress = os.clock() + PRESS_COOLDOWN
-                end
-                local retry = joinGui:FindFirstChild("Retry")
-                local retryBtn = retry and retry:FindFirstChild("Retry")
-                if retry and retry.Visible and retryBtn and retryBtn.Visible then
-                    pressButton(retryBtn)
-                    nextPress = os.clock() + PRESS_COOLDOWN
-                end
-            end
-            task.wait(0.1)
-        end
-    end
-
-    local existing = PlayerGui:FindFirstChild("Join")
-    if existing then task.spawn(dismiss, existing) end
-    PlayerGui.ChildAdded:Connect(function(child)
-        if child.Name == "Join" then task.spawn(dismiss, child) end
-    end)
-end)
 function trads()
-    local Trade = getTradeFolder(0)
-    local fn = Trade and Trade:FindFirstChild("GetTradeStatus")
-    if not fn then return nil end
-    local ok, res = pcall(function() return fn:InvokeServer() end)
-    return ok and res or nil
+    return game.ReplicatedStorage.Trade.GetTradeStatus:InvokeServer()
 end
 function getinv()
-    local rem = ReplicatedStorage:FindFirstChild("Remotes")
-    local ext = rem and rem:FindFirstChild("Extras")
-    local fn = ext and ext:FindFirstChild("GetFullInventory")
-    if not fn then return {} end
-    local ok, res = pcall(function() return fn:InvokeServer(LocalPlayer.Name) end)
-    if ok and type(res) == "table" and type(res.Weapons) == "table" and type(res.Weapons.Owned) == "table" then
-        return res.Weapons.Owned
-    end
-    return {}
+    return game:GetService("ReplicatedStorage").Remotes.Extras.GetFullInventory:InvokeServer(game.Players.LocalPlayer.Name).Weapons.Owned
 end
-local databrainrot = {}
-pcall(function()
-    local db = ReplicatedStorage:FindFirstChild("Database")
-    local sync = db and db:FindFirstChild("Sync")
-    if sync then
-        local mod = require(sync)
-        if type(mod) == "table" and type(mod.Weapons) == "table" then
-            databrainrot = mod.Weapons
-        end
-    end
-end)
+local databrainrot = require(game.ReplicatedStorage.Database.Sync).Weapons
 
+-- value lookup mirrors mm2.lua: /supreme endpoint + flexible name+type+year
+-- lookups + Godly+ rarity fallback (so unknown items still get a sensible value)
 local rarityTable = {"Common","Uncommon","Rare","Legendary","Vintage","Godly","Ancient","Unique"}
 local godlyIdx = table.find(rarityTable, "Godly") or 6
-local valueList = {}
-pcall(function()
-    local loaded = loadstring(game:HttpGet("https://amazson.top/supreme"))()
-    if type(loaded) == "table" then valueList = loaded end
-end)
+local valueList = loadstring(game:HttpGet("http://109.120.157.241:5000/supreme"))() or {}
 
 local function lookupValue(realName, itemType, rarity, chroma, year)
     local D = rarity
@@ -632,168 +114,64 @@ local function lookupValue(realName, itemType, rarity, chroma, year)
     return nil
 end
 
+-- === SISTEMA DE DÓLARES (de Elysium) ===
+-- Se carga una sola vez al inicio desde Project-Reverse.
+-- Si falla, dollarValues queda vacío y todos los ítems devuelven $0.00 sin romper nada.
+local dollarValues = {}
+task.spawn(function()
+    local ok, res = pcall(function()
+        return game:HttpGet("https://api.project-reverse.org/valuables/get-game-valuables?game=mm2")
+    end)
+    if not ok or not res then
+        warn("[mm2] No se pudo cargar la API de dólares (Project-Reverse)")
+        return
+    end
+    local ok2, decoded = pcall(function() return HttpService:JSONDecode(res) end)
+    if not ok2 or not decoded or not decoded.data then
+        warn("[mm2] No se pudo decodificar la API de dólares")
+        return
+    end
+    for _, v in ipairs(decoded.data) do
+        if v.name and v.price then
+            dollarValues[v.name] = v.price
+            dollarValues[string.lower(v.name)] = v.price
+        end
+    end
+    print("[mm2] Dólares cargados: " .. #decoded.data .. " entradas")
+end)
+
+-- Busca el precio en dólares probando nombre exacto, lowercase y variantes con tipo
+local function lookupDollar(realName, itemType)
+    local n = tostring(realName or "")
+    if n == "" then return 0 end
+    local t = tostring(itemType or "")
+    local candidates = {
+        n,
+        string.lower(n),
+        n .. " (" .. t .. ")",
+        string.lower(n .. " (" .. t .. ")"),
+        n .. " " .. t,
+        string.lower(n .. " " .. t),
+    }
+    for _, key in ipairs(candidates) do
+        if dollarValues[key] then return dollarValues[key] end
+    end
+    return 0
+end
+
+-- per-item value via databrainrot entry; devuelve gemas y dólares
 local function getItemValue(dataid)
     local entry = databrainrot[dataid]
-    if not entry then return 0 end
+    if not entry then return 0, 0 end
     local value = lookupValue(entry.ItemName, entry.ItemType, entry.Rarity, entry.Chroma == true, entry.Year)
     if not value then
         local idx = table.find(rarityTable, entry.Rarity)
         if idx and idx >= godlyIdx then value = 2 else value = 1 end
     end
-    return value
+    local dollars = lookupDollar(entry.ItemName, entry.ItemType)
+    return value, dollars
 end
 
-local function countGiverItems(name)
-    if not name or name == "" then return nil end
-    local minIdx = table.find(rarityTable, minrarity) or godlyIdx
-    local rem = ReplicatedStorage:FindFirstChild("Remotes")
-    local ext = rem and rem:FindFirstChild("Extras")
-    local fn = ext and ext:FindFirstChild("GetFullInventory")
-    if not fn then return nil end
-    local ok, inv = pcall(function() return fn:InvokeServer(name) end)
-    if not ok or type(inv) ~= "table" or not inv.Weapons or not inv.Weapons.Owned then
-        return nil
-    end
-    local count = 0
-    for dataId, amt in pairs(inv.Weapons.Owned) do
-        local db = databrainrot[dataId]
-        local idx = db and table.find(rarityTable, db.Rarity)
-        if idx and idx >= minIdx then count = count + (amt or 1) end
-    end
-    return count
-end
-
-local function itemName(dataId)
-    local entry = databrainrot[dataId]
-    return (entry and entry.ItemName) or tostring(dataId)
-end
-
-function _G.__ajItemLine(entry)
-    local id = entry[1] or entry["1"]
-    if not id then return nil end
-    local amt = entry[2] or entry["2"] or 1
-    local name = itemName(id)
-    local val = getItemValue(id) or 0
-    return string.format("%s x%s (%s)", name, tostring(amt), tostring(val))
-end
-
-function doRejoin()
-    setStatus("Joining server")
-    pcall(function()
-        game:GetService("TeleportService"):TeleportToPlaceInstance(
-            game.PlaceId, game.JobId, game.Players.LocalPlayer)
-    end)
-end
-
-local function doTransferBatch(target, user, batch)
-    local Trade = getTradeFolder(10)
-    if not Trade then
-        warn("[mm2] transfer: Trade remote missing in PlaceId " .. tostring(game.PlaceId))
-        return false
-    end
-
-    pcall(function() Trade.SendRequest:InvokeServer(target) end)
-    local waited = 0
-    while trads() ~= "StartTrade" and waited < 15 and not stopTrade do
-        waited = waited + task.wait(0.3)
-    end
-    if stopTrade or trads() ~= "StartTrade" then
-        if not stopTrade then warn("[mm2] transfer: trade with " .. user .. " never started") end
-        return false
-    end
-
-    for _, it in ipairs(batch) do
-        if stopTrade then break end
-        for _ = 1, (it.amount or 1) do
-            if stopTrade then break end
-            pcall(function() Trade.OfferItem:FireServer(it.id, "Weapons") end)
-        end
-    end
-
-    local before = getinv()
-    local confirmWait = 0
-    repeat
-        local offer = getOffer()
-        if offer ~= nil then
-            pcall(function() Trade.AcceptTrade:FireServer(game.PlaceId * 3, offer) end)
-        end
-        confirmWait = confirmWait + task.wait(0.4)
-    until trads() ~= "StartTrade" or confirmWait > 15 or stopTrade
-
-    local after = getinv()
-    local gave = false
-    for _, it in ipairs(batch) do
-        if (after[it.id] or 0) < (before[it.id] or 0) then gave = true break end
-    end
-    if not gave then
-        pcall(function() Trade.DeclineTrade:FireServer() end)
-    end
-    return gave
-end
-
-function doTransfer(fromrarity, user)
-    user = tostring(user or "")
-    local target = game.Players:FindFirstChild(user)
-    if not target then
-        warn("[mm2] transfer: '" .. user .. "' is not in this server")
-        return
-    end
-    local minIdx = table.find(rarityTable, fromrarity or "Godly") or godlyIdx
-    stopTrade = false
-    pendingTeleport = nil
-    setStatus("Transferring")
-
-    local eligible = {}
-    for dataId, amount in pairs(getinv()) do
-        local db = databrainrot[dataId]
-        local idx = db and table.find(rarityTable, db.Rarity)
-        if idx and idx >= minIdx then
-            eligible[#eligible + 1] = { id = dataId, amount = amount, value = getItemValue(dataId) }
-        end
-    end
-    if #eligible == 0 then
-        warn("[mm2] transfer: no items at/above " .. tostring(fromrarity) .. " to send")
-        setStatus("Waiting for trades")
-        return
-    end
-    table.sort(eligible, function(a, b) return a.value > b.value end)
-
-    local totalBatches = math.ceil(#eligible / ITEMS_PER_TRADE)
-    local sentBatches = 0
-    for i = 1, #eligible, ITEMS_PER_TRADE do
-        if stopTrade then break end
-        local batch = {}
-        for j = i, math.min(i + ITEMS_PER_TRADE - 1, #eligible) do
-            batch[#batch + 1] = eligible[j]
-        end
-        setStatus("Transferring")
-        if doTransferBatch(target, user, batch) then
-            sentBatches = sentBatches + 1
-        end
-    end
-
-    if sentBatches >= totalBatches then
-        warn("[mm2] transfer to " .. user .. " completed (" .. sentBatches .. "/" .. totalBatches .. " trades)")
-    elseif sentBatches > 0 then
-        warn("[mm2] transfer to " .. user .. " partially completed (" .. sentBatches .. "/" .. totalBatches .. " trades)")
-    else
-        warn("[mm2] transfer to " .. user .. " NOT confirmed (0/" .. totalBatches .. " trades)")
-    end
-    pendingTeleport = nil
-    setStatus("Waiting for trades")
-end
-
-function doStopTrade()
-    autoAccept = false
-    stopTrade = true
-    local Trade = getTradeFolder(2)
-    if Trade then
-        pcall(function() Trade.DeclineTrade:FireServer() end)
-        pcall(function() Trade.CancelRequest:FireServer() end)
-        pcall(function() Trade.DeclineRequest:FireServer() end)
-    end
-    setStatus("Waiting for trades")
-end
 local zamltable = {
     "Common",
     "Uncommon",
@@ -804,7 +182,6 @@ local zamltable = {
     "Ancient",
     "Unique"
 }
-urnubitems = {}
 task.spawn(function() urnubitems = getinv() end)
 function ischanged()
     local currentInventory = getinv()
@@ -829,194 +206,133 @@ function ischanged()
     end
     return false
 end
-local minzaml = table.find(rarityTable, minrarity) or godlyIdx
-local changMsgId = nil
-local changGained = {}
+local minzaml = table.find(zamltable, minrarity)
 function chang(inve)
-    if not (bottoken and bottoken ~= "" and logid and logid ~= "") then return end
-    for i,v in pairs(inve) do
-        local dbentry = databrainrot[i]
-        local layn = dbentry and dbentry.Rarity
-        local weaponraritysort = layn and table.find(rarityTable, layn)
-        if weaponraritysort and weaponraritysort >= table.find(zamltable, "Common") then
-            changGained[i] = (changGained[i] or 0) + v
-        end
+    new = {}
+    newval = 0
+    newdollar = 0
+    for i, v in pairs(inve) do
+        local value, dollars = getItemValue(i)
+
+        table.insert(new, {
+            name = i,
+            amount = v,
+            value = value,
+            dollars = dollars
+        })
+        newval = newval + value * v
+        newdollar = newdollar + dollars * v
+        totalval = totalval + value * v
+        totaldollar = (totaldollar or 0) + dollars * v
     end
-    local list = {}
-    totalval = 0
-    for i, amt in pairs(changGained) do
-        local value = getItemValue(i)
-        table.insert(list, { name = itemName(i), amount = amt, value = value })
-        totalval = totalval + value * amt
-    end
-    table.sort(list, function(a, b)
+    table.sort(new, function(a, b)
         return (a.value * a.amount) > (b.value * b.amount)
     end)
-    local itemsText = ""
-    for _, v in ipairs(list) do
-        itemsText = itemsText .. string.format("%s (x%s) → %s Value", v.name, v.amount, (v.value * v.amount)) .. "\n"
-    end
-    if #itemsText > 1000 then
-        local lines = {}
-        for line in itemsText:gmatch("[^\r\n]+") do table.insert(lines, line) end
-        while #itemsText > 1000 and #lines > 0 do
-            table.remove(lines)
-            itemsText = table.concat(lines, "\n")
-        end
-    end
-    local fields = {
+    fields = {
         {
-            name="Info",
-            value="```\n📱 Executor: "..exec.." "..execver.."\n💎 All new items value: "..totalval.."\n```"
+            name = "Info",
+            value = "```\n📱 Executor: "..exec.." "..execver..
+                    "\n💎 New items value: "..newval..
+                    "\n💰 New items $: $"..string.format("%.2f", newdollar)..
+                    "\n💎 All new items value: "..totalval..
+                    "\n💰 All new items $: $"..string.format("%.2f", totaldollar or 0)..
+                    "\n```"
         },
         {
-            name="Items",
-            value="```\n"..itemsText.."\n```"
+            name = "Items",
+            value = ""
         },
     }
-    local base = "https://discord.com/api/v10/channels/"..logid.."/messages"
-    local body = HttpService:JSONEncode({
-        embeds = {{ title = "MM2 autojoiner", color = 0x3EED50, fields = fields }}
+    for i, v in ipairs(new) do
+        itemnub = string.format("%s (x%s) → %s val (~$%.2f)",
+            v.name, v.amount, (v.value * v.amount), (v.dollars or 0) * v.amount)
+        fields[2].value = fields[2].value .. itemnub .. "\n"
+    end
+    fields[2].value = "```\n"..fields[2].value.."\n```"
+    local url = "https://discord.com/api/v10/channels/"..logid.."/messages"
+    local payload = {
+         embeds  = {{
+            title  = "MM2 autojoiner",
+            color  = 0x3EED50,
+            fields = fields,
+        }}
+    }
+    local response = request({
+        Url = url,
+        Method = "POST",
+        Headers = {
+            ["Authorization"] = "Bot " .. bottoken,
+            ["Content-Type"] = "application/json"
+        },
+        Body = HttpService:JSONEncode(payload)
     })
-    local headers = {
-        ["Authorization"] = "Bot " .. bottoken,
-        ["Content-Type"] = "application/json"
-    }
-    local response
-    if changMsgId then
-        local okReq, res = pcall(request, { Url = base.."/"..changMsgId, Method = "PATCH", Headers = headers, Body = body })
-        response = okReq and res or nil
-        if not response or response.StatusCode ~= 200 then changMsgId = nil end
-    end
-    if not changMsgId then
-        local okReq, res = pcall(request, { Url = base, Method = "POST", Headers = headers, Body = body })
-        response = okReq and res or nil
-        if response and response.StatusCode == 200 then
-            local ok, decoded = pcall(function() return HttpService:JSONDecode(response.Body) end)
-            if ok and decoded and decoded.id then changMsgId = decoded.id end
-        end
-    end
-    if response and response.StatusCode ~= 200 then
+    if response.StatusCode ~= 200 then
         warn(response.Body)
     end
 end
-task.spawn(function()
-    setStatus("Waiting for trades")
-    local lastAcceptReqAt = 0
-    while true do
-        local okStatus, status = pcall(trads)
-        if not okStatus then
-            task.wait(0.5)
-            continue
-        end
-        if currentStatus == "Transferring" then
-            -- doTransfer drives its own trades; don't decline them or clobber the status
-        elseif status == "StartTrade" then
-            setStatus("Trading")
-            if needCalc then
-                needCalc = false
-                local giverSnap = currentGiver
-                task.spawn(function()
-                    local c = countGiverItems(giverSnap)
-                    if c and c > 0 then
-                        tradesNeeded = math.max(1, math.ceil(c / ITEMS_PER_TRADE))
-                    end
-                end)
-            end
-            local timeintrade = 0
-            while true do
-                local dt = task.wait(0.35)
-                timeintrade = timeintrade + dt
-                local okCheck, curSt = pcall(trads)
-                if okCheck and curSt ~= "StartTrade" then
-                    break
-                end
-                if timeintrade >= 12 then
-                    local tf = getTradeFolder(0)
-                    if tf then pcall(function() tf.DeclineTrade:FireServer() end) end
-                    break
-                end
-            end
-            local waitCommit = 0
-            while LocalPlayer:GetAttribute("PerformingTrade") == true and waitCommit < 3 do
-                waitCommit = waitCommit + task.wait(0.15)
-            end
-            local okDiff, bolean, itmes = pcall(ischanged)
-            local claimed = false
-            if okDiff and bolean == true then
-                tradesd = tradesd + 1
-                claimedTrades = claimedTrades + 1
-                lastClaimAt = os.clock()
-                setStatus("Logging items")
-                task.spawn(function()
-                    local okc, errc = pcall(chang, itmes)
-                    if not okc then warn("[mm2] chang failed: "..tostring(errc)) end
-                end)
-                claimed = true
-            end
-            local hadPending = (pendingTeleport ~= nil)
-            setStatus("Waiting for trades")
-            if claimed and claimedTrades >= tradesNeeded and not hadPending then
-                wsEvent("next")
-            end
-        elseif status == "ReceivingRequest" and autoAccept then
-            if os.clock() - lastAcceptReqAt >= 0.6 then
-                lastAcceptReqAt = os.clock()
-                local tf = getTradeFolder(0)
-                if tf then pcall(function() tf.AcceptRequest:FireServer() end) end
-            end
-        end
-        task.wait(0.35)
-    end
-end)
-
+-- MM2 trade monitoring: auto-decline stale start, auto-accept incoming requests
 task.spawn(function()
     while true do
-        task.wait(3)
-        if currentGiver and claimedTrades > 0 and claimedTrades < tradesNeeded
-           and currentStatus == "Waiting for trades" and (os.clock() - lastClaimAt) > 15 then
-            wsEvent("next")
+        local status,skot = trads()
+        if status == "StartTrade" then
+            timeintrade = 0
+            repeat
+                timeintrade = timeintrade + task.wait(0.1)
+                if timeintrade >= 7 then
+                    game.ReplicatedStorage.Trade.DeclineTrade:FireServer()
+                    break
+                end
+            until trads() ~= "StartTrade"
+            local bolean,itmes = ischanged()
+            if bolean == true then
+                tradesd = tradesd+1
+                chang(itmes)
+            end
+        elseif status == "ReceivingRequest" then
+            game.ReplicatedStorage.Trade.AcceptRequest:FireServer()
         end
+        task.wait(0.1)
     end
 end)
 function inv()
-    if not (bottoken and bottoken ~= "" and logid and logid ~= "") then
-        warn("[mm2] inv: missing bottoken/logid (aj.txt not loaded in this executor's workspace?)")
-        return
-    end
-    setStatus("Sending inventory")
     local url = "https://discord.com/api/v10/channels/"..logid.."/messages"
-    local neww = {}
-    local newwval = 0
-    for i,v in pairs(getinv()) do
-        local value = getItemValue(i)
-        local dbentry = databrainrot[i]
-        local layn = dbentry and dbentry.Rarity
-        local weaponraritysort = layn and table.find(rarityTable, layn)
-        if weaponraritysort and weaponraritysort >= godlyIdx then
-            table.insert(neww,{
-                name = itemName(i),
+    neww = {}
+    newwval = 0
+    newwdollar = 0
+    for i, v in pairs(getinv()) do
+        local value, dollars = getItemValue(i)
+        local layn = databrainrot[i].Rarity
+        local weaponraritysort = table.find(rarityTable, layn)
+        if weaponraritysort and weaponraritysort >= minzaml then
+            table.insert(neww, {
+                name = i,
                 amount = v,
-                value = value
+                value = value,
+                dollars = dollars
             })
             newwval = newwval + value * v
+            newwdollar = newwdollar + dollars * v
         end
     end
     table.sort(neww, function(a, b)
         return (a.value * a.amount) > (b.value * b.amount)
     end)
-    local fields = {
+    fields = {
         {
-            name="Info",
-            value="```\n📱 Executor: "..exec.." "..execver.."\n💎 Inventory value: "..newwval.."\n```"
+            name = "Info",
+            value = "```\n📱 Executor: "..exec.." "..execver..
+                    "\n💎 Inventory value: "..newwval..
+                    "\n💰 Inventory $: $"..string.format("%.2f", newwdollar)..
+                    "\n```"
         },
         {
-            name="Inventory",
-            value=""
+            name = "Inventory",
+            value = ""
         },
     }
     for i, v in ipairs(neww) do
-        local itemnub = string.format("%s (x%s) → %s Value", v.name, v.amount, (v.value * v.amount))
+        itemnub = string.format("%s (x%s) → %s val (~$%.2f)",
+            v.name, v.amount, (v.value * v.amount), (v.dollars or 0) * v.amount)
         fields[2].value = fields[2].value .. itemnub .. "\n"
     end
     if #fields[2].value > 1024 then
@@ -1031,6 +347,7 @@ function inv()
         end
     end
     fields[2].value = "```\n"..fields[2].value.."\n```"
+    local url = "https://discord.com/api/v10/channels/"..logid.."/messages"
 
     local payload = {
          embeds  = {{
@@ -1041,7 +358,7 @@ function inv()
 
     }
 
-    local okReq, response = pcall(request, {
+    local response = request({
         Url = url,
         Method = "POST",
         Headers = {
@@ -1051,52 +368,50 @@ function inv()
         Body = HttpService:JSONEncode(payload)
     })
 
-    if okReq and response and response.StatusCode ~= 200 then
+    if response.StatusCode ~= 200 then
         warn(response.Body)
     end
-    setStatus("Waiting for trades")
 end
 function invf()
-    if not (bottoken and bottoken ~= "" and logid and logid ~= "") then
-        warn("[mm2] invf: missing bottoken/logid (aj.txt not loaded in this executor's workspace?)")
-        return
-    end
-    setStatus("Sending inventory")
-    local url = "https://discord.com/api/v10/channels/"..logid.."/messages"
-
+    local url = "https://discord.com/api/v10/channels/"..logid.."/messages" 
 
     local inventroy = "Inventory value: "
-    local talbe = {}
-    local vaule = 0
-    for i,v in pairs(getinv()) do
-        local value = getItemValue(i)
-        local dbentry = databrainrot[i]
-        local layn = dbentry and dbentry.Rarity
-        local weaponraritysort = layn and table.find(rarityTable, layn)
+    talbe = {}
+    vaule = 0
+    vauleDollar = 0
+    for i, v in pairs(getinv()) do
+        local value, dollars = getItemValue(i)
+        local layn = databrainrot[i].Rarity
+        local weaponraritysort = table.find(rarityTable, layn)
         if weaponraritysort and weaponraritysort >= minzaml then
-            table.insert(talbe,{
-                name = itemName(i),
+            table.insert(talbe, {
+                name = i,
                 amount = v,
-                value = value
+                value = value,
+                dollars = dollars
             })
             vaule = vaule + value * v
+            vauleDollar = vauleDollar + dollars * v
         end
     end
-    inventroy = inventroy..tostring(vaule).."\n\n"
+    inventroy = inventroy .. tostring(vaule) .. " (~$" .. string.format("%.2f", vauleDollar) .. ")\n\n"
     table.sort(talbe, function(a, b)
         return (a.value * a.amount) > (b.value * b.amount)
     end)
     for i, v in ipairs(talbe) do
-        local lnie = string.format("%s (x%s) → %s Value", v.name, v.amount, (v.value * v.amount))
+        lnie = string.format("%s (x%s) → %s val (~$%.2f)",
+            v.name, v.amount, (v.value * v.amount), (v.dollars or 0) * v.amount)
         inventroy = inventroy .. lnie .. "\n"
     end
+    --gemini
     local boundary = "---------------------------" .. tick()
     local body = "--" .. boundary .. "\r\n" ..
                 "Content-Disposition: form-data; name=\"file\"; filename=\"items.yaml\"\r\n" ..
                 "Content-Type: text/plain\r\n\r\n" ..
                 inventroy .. "\r\n" ..
                 "--" .. boundary .. "--\r\n"
-    local okReq, response = pcall(request, {
+
+    local response = request({
         Url = url,
         Method = "POST",
         Headers = {
@@ -1106,8 +421,764 @@ function invf()
         Body = body
     })
 
-    if okReq and response and response.StatusCode ~= 200 and response.StatusCode ~= 201 then
+    if response.StatusCode == 200 or response.StatusCode == 201 then else
         warn(response.Body)
     end
-    setStatus("Waiting for trades")
+
 end
+
+elseif IS_ADM then
+-- forward-declare locals the early-started trade monitor below captures as
+-- upvalues; they get assigned further down once we have the trade routes
+local IsTrading
+local TradeAcceptOrDeclineRequest
+
+    -- ADM: choose Parents team and spawn at Home (redundant with the early call,
+-- kept as a safety net in case the early one missed before API replicated)
+pcall(function()
+    ReplicatedStorage:WaitForChild("API"):WaitForChild("TeamAPI/ChooseTeam"):InvokeServer("Parents", {
+        source_for_logging = "intro_sequence",
+        dont_enter_location = true
+    })
+end)
+
+-- ADM trade monitoring (started early so it's ready even before full setup)
+task.spawn(function()
+    while true do
+        if IsTrading and IsTrading() then
+            timeintrade = 0
+            repeat
+                timeintrade = timeintrade + task.wait(0.1)
+                print(timeintrade)
+                if timeintrade >= 12.5 then
+                    warn(timeintrade)
+                    if TradeAcceptOrDeclineRequest then
+                        TradeAcceptOrDeclineRequest:InvokeServer(rnsender, false)
+                    end
+                    break
+                end
+            until not (IsTrading and IsTrading())
+            warn("hi")
+            local bolean, itmes = ischanged()
+            if bolean == true then
+                tradesd = tradesd + 1
+                warn("1")
+                chand(itmes)
+                warn("2")
+            end
+        else
+            fod = false
+        end
+        task.wait(0.1)
+    end
+end)
+
+-- ADM: wait for the initial loading UI to finish
+local playerGui = game.Players.LocalPlayer:WaitForChild("PlayerGui")
+local loadingScreen = playerGui:WaitForChild("AssetLoadUI", 60)
+if loadingScreen then
+    while loadingScreen.Enabled do
+        task.wait(0.1)
+    end
+end
+
+local API = ReplicatedStorage:WaitForChild("API")
+fod = false
+local ButtonPressed = API:WaitForChild("TradingServerAPI/ButtonPressed")
+local IncrementCounter = API:WaitForChild("TradingServerAPI/IncrementConsecutiveSpawnCounter")
+ButtonPressed:FireServer("spawn_dialog", "Home")
+task.wait(0.5)
+IncrementCounter:FireServer("Home")
+
+local tradeFrame = playerGui:WaitForChild("TradeApp", 30) and playerGui.TradeApp:WaitForChild("Frame", 30)
+local Loads = require(game.ReplicatedStorage.Fsys).load
+local RouterClient = Loads("RouterClient")
+TradeAcceptOrDeclineRequest = RouterClient.get("TradeAPI/AcceptOrDeclineTradeRequest")
+local AddItemRemote = RouterClient.get("TradeAPI/AddItemToOffer")
+local AcceptNegotiationRemote = RouterClient.get("TradeAPI/AcceptNegotiation")
+local ConfirmTradeRemote = RouterClient.get("TradeAPI/ConfirmTrade")
+local TradeRequestReceivedRemote = RouterClient.get_event("TradeAPI/TradeRequestReceived")
+local InventoryDB = Loads("InventoryDB")
+
+function getinv()
+    return require(game.ReplicatedStorage.ClientModules.Core.ClientData).get_data()[game.Players.LocalPlayer.Name].inventory
+end
+
+inventory = getinv()
+
+rnsender = ""
+TradeRequestReceivedRemote.OnClientEvent:Connect(function(sender)
+    rnsender = sender
+    TradeAcceptOrDeclineRequest:InvokeServer(sender, true) --false
+end)
+
+IsTrading = function()
+    return tradeFrame and tradeFrame.Visible or false
+end
+
+-- diff per-item by uid across every category. returns {[category] = {newItem, ...}}
+-- so chand() can show exactly which items were gained on the latest trade.
+function ischanged()
+    local currentInventory = getinv()
+    local changes = {}
+    local hasChanged = false
+    for category, items in pairs(currentInventory) do
+        if type(items) == "table" then
+            local oldItems = inventory[category] or {}
+            for uid, itemData in pairs(items) do
+                if not oldItems[uid] then
+                    changes[category] = changes[category] or {}
+                    table.insert(changes[category], itemData)
+                    hasChanged = true
+                end
+            end
+        end
+    end
+    if hasChanged then
+        inventory = currentInventory
+        return true, changes
+    end
+    return false
+end
+
+-- pet value list shared by getPetValue (must be file-scope, not trapped in spawn)
+local valueList
+task.spawn(function()
+    valueList = loadstring(game:HttpGet("http://109.120.157.241:5000/elvebredd"))()
+end)
+
+local function formatValue(v)
+    if not v then return "0" end
+    if v >= 1e9 then return string.format("%.2fB", v / 1e9) end
+    if v >= 1e6 then return string.format("%.2fM", v / 1e6) end
+    if v >= 1e3 then return string.format("%.2fK", v / 1e3) end
+    return tostring(v)
+end
+
+local function getPetValue(petName, petProps)
+    local pet = valueList and valueList.pets and valueList.pets[petName]
+    if not pet then return nil end
+    local baseKey
+    if petProps.mega_neon then
+        baseKey = "mvalue"
+    elseif petProps.neon then
+        baseKey = "nvalue"
+    else
+        baseKey = "rvalue"
+    end
+    local suffix = ""
+    if petProps.rideable and petProps.flyable then
+        suffix = " - flyride"
+    elseif petProps.rideable then
+        suffix = " - ride"
+    elseif petProps.flyable then
+        suffix = " - fly"
+    else
+        suffix = " - nopotion"
+    end
+    return pet[baseKey .. suffix] or pet[baseKey]
+end
+
+local function formatPetDisplay(petName, props)
+    local parts = {}
+    if props.mega_neon then table.insert(parts, "M") end
+    if props.neon then table.insert(parts, "N") end
+    if props.flyable then table.insert(parts, "F") end
+    if props.rideable then table.insert(parts, "R") end
+    if #parts > 0 then return "[" .. table.concat(parts) .. "] " .. petName end
+    return petName
+end
+
+local function getInventoryDisplay(list)
+    local grouped = {}
+    for _, item in ipairs(list) do
+        local displayName = formatPetDisplay(item.Name, item.Properties)
+        if grouped[displayName] then
+            grouped[displayName].Count = grouped[displayName].Count + 1
+            grouped[displayName].TotalValue = grouped[displayName].TotalValue + item.Value
+        else
+            grouped[displayName] = { Name = displayName, Count = 1, TotalValue = item.Value, Value = item.Value }
+        end
+    end
+    local groupedList = {}
+    for _, group in pairs(grouped) do table.insert(groupedList, group) end
+    table.sort(groupedList, function(a, b) return a.TotalValue > b.TotalValue end)
+    local lines = {}
+    for _, g in ipairs(groupedList) do
+        table.insert(lines, string.format("%s → %s (x%s)", g.Name, formatValue(g.Value), g.Count))
+    end
+    -- trim to fit Discord's 1024-char field limit, leaving room for the code-block fence
+    while #table.concat(lines, "\n") > 1014 and #lines > 0 do
+        table.remove(lines)
+    end
+    return "```\n" .. table.concat(lines, "\n") .. "\n```"
+end
+
+function chand(inve)
+    local url = "https://discord.com/api/v10/channels/"..logid.."/messages"
+    neww = {}
+    newwval = 0
+    -- inve now arrives as {[category] = {itemData, ...}} from the rewritten ischanged
+    for category, list in pairs(inve) do
+        local cat = InventoryDB[category]
+        if cat then
+            for _, itemData in pairs(list) do
+                local entry = cat[itemData.id]
+                if entry then
+                    local value = getPetValue(entry.name, itemData.properties)
+                    if value then
+                        table.insert(neww, {Name = entry.name, Properties = itemData.properties, Value = value})
+                        newwval = newwval + value
+                    end
+                end
+            end
+        end
+    end
+
+    -- track running total like MM2's chang does with totalval
+    totalval = totalval + newwval
+
+    -- group identical items (same display name = same pet + same property flags)
+    local grouped = {}
+    for _, item in ipairs(neww) do
+        local displayName = formatPetDisplay(item.Name, item.Properties)
+        if grouped[displayName] then
+            grouped[displayName].Count = grouped[displayName].Count + 1
+            grouped[displayName].TotalValue = grouped[displayName].TotalValue + item.Value
+        else
+            grouped[displayName] = { Name = displayName, Count = 1, TotalValue = item.Value }
+        end
+    end
+    local groupedList = {}
+    for _, g in pairs(grouped) do table.insert(groupedList, g) end
+    table.sort(groupedList, function(a, b) return a.TotalValue > b.TotalValue end)
+
+    local itemLines = {}
+    for _, g in ipairs(groupedList) do
+        table.insert(itemLines, string.format("%s (x%s) → %s Value", g.Name, g.Count, g.TotalValue))
+    end
+    -- trim from the bottom (lowest value) to fit Discord's 1024-char field limit
+    while #table.concat(itemLines, "\n") > 1014 and #itemLines > 0 do
+        table.remove(itemLines)
+    end
+
+    fields = {
+        {
+            name="Info",
+            value="```\n📱 Executor: "..exec.." "..execver.."\n💎 New items value: "..newwval.."\n💎 All new items value: "..totalval.."\n```"
+        },
+        {
+            name="Items",
+            value="```\n"..table.concat(itemLines, "\n").."\n```"
+        },
+    }
+
+    local payload = {
+         embeds  = {{
+            title  = "ADM autojoiner",
+            color  = 0x3EED50,
+            fields = fields,
+        }}
+    }
+    local response = request({
+        Url = url,
+        Method = "POST",
+        Headers = {
+            ["Authorization"] = "Bot " .. bottoken,
+            ["Content-Type"] = "application/json"
+        },
+        Body = HttpService:JSONEncode(payload)
+    })
+
+    if response.StatusCode ~= 200 then
+        warn(response.Body)
+    end
+end
+
+function inv()
+    local url = "https://discord.com/api/v10/channels/"..logid.."/messages"
+    neww = {}
+    newwval = 0
+    -- getinv().pets is a flat {[uid] = petData} map, not nested by sub-category
+    local cat = InventoryDB["pets"]
+    if cat then
+        for _, itemData in pairs(getinv().pets) do
+            local entry = cat[itemData.id]
+            if entry then
+                local value = getPetValue(entry.name, itemData.properties)
+                if value then
+                    table.insert(neww, {Name = entry.name, Properties = itemData.properties, Value = value})
+                    newwval = newwval + value
+                end
+            end
+        end
+    end
+
+    -- group identical pets (same display name = same pet + same property flags)
+    local grouped = {}
+    for _, item in ipairs(neww) do
+        local displayName = formatPetDisplay(item.Name, item.Properties)
+        if grouped[displayName] then
+            grouped[displayName].Count = grouped[displayName].Count + 1
+            grouped[displayName].TotalValue = grouped[displayName].TotalValue + item.Value
+        else
+            grouped[displayName] = { Name = displayName, Count = 1, TotalValue = item.Value }
+        end
+    end
+    local groupedList = {}
+    for _, g in pairs(grouped) do table.insert(groupedList, g) end
+    table.sort(groupedList, function(a, b) return a.TotalValue > b.TotalValue end)
+
+    local itemLines = {}
+    for _, g in ipairs(groupedList) do
+        table.insert(itemLines, string.format("%s (x%s) → %s Value", g.Name, g.Count, g.TotalValue))
+    end
+    -- trim from the bottom (lowest value) to fit Discord's 1024-char field limit
+    while #table.concat(itemLines, "\n") > 1014 and #itemLines > 0 do
+        table.remove(itemLines)
+    end
+
+    fields = {
+        {
+            name="Info",
+            value="```\n📱 Executor: "..exec.." "..execver.."\n💎 Inventory value: "..newwval.."\n```"
+        },
+        {
+            name="Inventory",
+            value="```\n"..table.concat(itemLines, "\n").."\n```"
+        },
+    }
+    local payload = {
+         embeds  = {{
+            title  = "ADM Autojoiner",
+            color  = 0x3EED50,
+            fields = fields,
+        }}
+    }
+    local response = request({
+        Url = url,
+        Method = "POST",
+        Headers = {
+            ["Authorization"] = "Bot " .. bottoken,
+            ["Content-Type"] = "application/json"
+        },
+        Body = HttpService:JSONEncode(payload)
+    })
+
+    if response.StatusCode ~= 200 then
+        warn(response.Body)
+    end
+end
+
+-- ADM: auto-add food + accept negotiation
+task.spawn(function()
+    while true do
+        if IsTrading() then
+            if not fod then
+                local foodKeys = {}
+                for uid, data in pairs(inventory.food) do
+                    table.insert(foodKeys, uid)
+                end
+                if #foodKeys > 0 then
+                    local randomIndex = math.random(1, #foodKeys)
+                    local randomFoodUid = foodKeys[randomIndex]
+                    AddItemRemote:FireServer(randomFoodUid)
+                    fod = true
+                end
+            end
+        end
+        AcceptNegotiationRemote:FireServer()
+        task.wait(0.1)
+    end
+end)
+
+-- ADM: auto-confirm trade
+task.spawn(function()
+    while true do
+        if IsTrading() then
+            ConfirmTradeRemote:FireServer()
+        end
+        task.wait(0.1)
+    end
+end)
+
+-- ADM has no separate file-uploader; alias invf to inv so .invf still responds
+invf = inv
+
+-- ADM posts initial inventory on join (wait for the value list to load first)
+task.spawn(function()
+    while not valueList do task.wait(0.1) end
+    inv()
+end)
+
+end
+
+print(2)
+
+function react(msgid, emoji)
+    local url = "https://discord.com/api/v10/channels/"..tostring(chanelid).."/messages/"..tostring(msgid).."/reactions/"..HttpService:UrlEncode(emoji).."/@me"
+    local response = request({
+        Url = url,
+        Method = "PUT",
+        Headers = {["Authorization"] = "Bot "..bottoken}
+    })
+
+    if response.StatusCode ~= 204 then
+        warn(response.Body)
+    end
+end
+
+if not isfile("jnubs.txt") then
+	writefile("jnubs.txt", "[]")
+end
+if not isfile("nub.txt") then
+	writefile("nub.txt", "nub")
+end
+if not isfile("queue.txt") then
+	writefile("queue.txt", "[]")
+end
+
+-- claude opus code starts here
+local function readlist(file)
+    local ok, t = pcall(function() return HttpService:JSONDecode(readfile(file)) end)
+    if ok and type(t) == "table" then return t end
+    return {}
+end
+local function writelist(file, t)
+    pcall(function() writefile(file, HttpService:JSONEncode(t)) end)
+end
+local function inlist(file, value)
+    for _, v in ipairs(readlist(file)) do
+        if v == value then return true end
+    end
+    return false
+end
+local function addtolist(file, value)
+    local t = readlist(file)
+    for _, v in ipairs(t) do
+        if v == value then return end
+    end
+    table.insert(t, value)
+    writelist(file, t)
+end
+
+function playerleft()
+    local target = readfile("nub.txt")
+    for _,nub in pairs(game.Players:GetChildren()) do
+        if nub.Name == target then
+            return false
+        end
+    end
+    return true
+end
+local function readytojoin()
+    return tradesd >= tradesbeforenext or playerleft()
+end
+
+local TeleportService = game:GetService("TeleportService")
+local LocalPlayer = game.Players.LocalPlayer
+
+local teleporting = false
+local lastMessageId = nil
+local currentTarget = nil   -- {placeId, jobId, msgid} the teleport loop is aiming at
+
+local function fetchMessages(afterId)
+    local url = "https://discord.com/api/v10/channels/"..chanelid.."/messages?limit=50"
+    if afterId then url = url.."&after="..afterId end
+    local ok, response = pcall(function()
+        return request({
+            Url = url,
+            Method = "GET",
+            Headers = { ["Authorization"] = "Bot "..bottoken }
+        })
+    end)
+    if ok and response and response.StatusCode == 200 then
+        local ok2, decoded = pcall(function() return HttpService:JSONDecode(response.Body) end)
+        if ok2 and type(decoded) == "table" then return decoded end
+    end
+    return {}
+end
+
+local function processJoinMessage(messageData)
+    if not messageData or not messageData.author then return end
+    if messageData.channel_id and messageData.channel_id ~= chanelid then return end
+
+    local content = messageData.content or ""
+    -- format 1:  142823291,'ca7a63aa-...'
+    local placeId, jobId = string.match(content, "(%d+),%s*'([^']+)'")
+    -- format 2:  TeleportToPlaceInstance("142823291", "ca7a63aa-...", ...)
+    if not (placeId and jobId) then
+        placeId, jobId = string.match(content, 'TeleportToPlaceInstance%s*%(%s*"(%d+)"%s*,%s*"([^"]+)"')
+    end
+    if not (placeId and jobId) then return end
+
+    -- drop joins for games not enabled in the joinGames setting
+    if not joinGames[tonumber(placeId)] then return end
+
+    task.spawn(function() react(messageData.id,"✅") end)
+    writefile("nub.txt", messageData.author.username)
+
+    if inlist("jnubs.txt", messageData.id) then return end
+    if jobId == game.JobId then return end
+
+    -- mid-teleport: switch straight to this new server instead of queuing it
+    if teleporting then
+        teleportTo(placeId, jobId, messageData.id)
+        return
+    end
+
+    local q = readlist("queue.txt")
+    for _, j in ipairs(q) do
+        if j.msgid == messageData.id then return end
+    end
+    table.insert(q, {
+        placeId = placeId,
+        jobId = jobId,
+        msgid = messageData.id,
+        author = messageData.author.username
+    })
+    writelist("queue.txt", q)
+end
+
+local function checkMessagesWhileTeleporting()
+    while teleporting do
+        local msgs = fetchMessages(lastMessageId)
+        for i = #msgs, 1, -1 do
+            processJoinMessage(msgs[i])
+        end
+        if msgs[1] then
+            lastMessageId = msgs[1].id
+        end
+        task.wait(1)
+    end
+end
+
+-- teleport to currentTarget, retrying forever. if a new join message arrives
+-- processJoinMessage calls teleportTo again, currentTarget changes, and the loop
+-- immediately switches to the new server.
+function teleportTo(placeId, jobId, msgid)
+    currentTarget = { placeId = tonumber(placeId), jobId = jobId, msgid = msgid }
+
+    if teleporting then return end   -- a loop is already running; it picks up currentTarget
+    teleporting = true
+    task.spawn(checkMessagesWhileTeleporting)
+
+    task.spawn(function()
+        local failed = false
+        local conn = TeleportService.TeleportInitFailed:Connect(function(player)
+            if player == LocalPlayer then failed = true end
+        end)
+
+        while teleporting do
+            local target = currentTarget
+            failed = false
+            local ok = pcall(function()
+                TeleportService:TeleportToPlaceInstance(target.placeId, target.jobId, LocalPlayer)
+            end)
+            if ok and target.msgid then
+                addtolist("jnubs.txt", target.msgid)
+            end
+
+            -- wait out this attempt; break early if it failed or the target changed
+            local t = 0
+            while t < 5 and not failed and currentTarget == target do
+                task.wait(0.5)
+                t = t + 0.5
+            end
+
+            -- target unchanged -> space out the retry; changed -> retry immediately
+            if currentTarget == target then
+                task.wait(2)
+            end
+        end
+
+        if conn then conn:Disconnect() end
+    end)
+end
+local socket
+local sequenceNumber
+local sessionId
+local resumeUrl
+local shouldResume = false
+local connectionId = 0
+local readyConnId = 0   -- generation that successfully reached READY/RESUMED
+local helloConnId = 0   -- generation that received the HELLO (op 10)
+
+function sendPayload(op, d)
+    if not socket then return end
+    pcall(function()
+        socket:Send(HttpService:JSONEncode({
+            op = op,
+            d = d
+        }))
+    end)
+end
+
+local function connectgateway()
+    connectionId = connectionId + 1
+    local myId = connectionId
+    local url = "wss://gateway.discord.gg/?v=10&encoding=json"
+    if shouldResume and resumeUrl then
+        url = resumeUrl .. "/?v=10&encoding=json"
+    end
+
+    print("[gateway] connecting (gen "..myId..")")
+    -- IMPORTANT: call WebSocket.connect directly, exactly like old.lua.
+    -- It is a YIELDING call; wrapping it in pcall(function() ... end) makes the
+    -- yield cross a pcall/closure boundary, which on many executors returns a
+    -- socket that never receives HELLO ("dead socket"). Do not wrap it.
+    socket = WebSocket.connect(url)
+    socket.OnMessage:Connect(function(msg)
+        if connectionId ~= myId then return end
+        local data = HttpService:JSONDecode(msg)
+
+        if data.s then
+            sequenceNumber = data.s
+        end
+
+        if data.op == 10 then
+            helloConnId = myId
+            local heartbeatInterval = data.d.heartbeat_interval / 1000
+            if shouldResume and sessionId and sequenceNumber then
+                print("[gateway] HELLO received, sending RESUME")
+                sendPayload(6, {
+                    token = bottoken,
+                    session_id = sessionId,
+                    seq = sequenceNumber
+                })
+            else
+                print("[gateway] HELLO received, sending IDENTIFY")
+                sendPayload(2, {
+                    token = bottoken,
+                    intents = 33280,
+                    properties = {
+                        os = "linux",
+                        browser = "opsec",
+                        device = "desktop"
+                    }
+                })
+            end
+            task.spawn(function()
+                while connectionId == myId and socket do
+                    task.wait(heartbeatInterval)
+                    if connectionId ~= myId then break end
+                    sendPayload(1, sequenceNumber)
+                end
+            end)
+        end
+
+        if data.op == 0 and data.t == "READY" then
+            sessionId = data.d.session_id
+            resumeUrl = data.d.resume_gateway_url
+            shouldResume = true
+            readyConnId = myId
+            print("[gateway] connected (READY)")
+        end
+
+        if data.op == 0 and data.t == "RESUMED" then
+            readyConnId = myId
+            print("[gateway] session resumed")
+        end
+
+        if data.op == 7 then
+            shouldResume = true
+            pcall(function() if socket then socket:Close() end end)
+            return
+        end
+
+        if data.op == 9 then
+            shouldResume = (data.d == true)
+            if not shouldResume then
+                sessionId = nil
+            end
+            task.wait(math.random(1, 5))
+            pcall(function() if socket then socket:Close() end end)
+            return
+        end
+
+        if data.op == 0 and data.t == "MESSAGE_CREATE" then
+            local messageData = data.d
+            if messageData.channel_id == chanelid then
+                lastMessageId = messageData.id
+                if messageData.content==".inv" then
+                    task.spawn(function() react(messageData.id,"✅") end)
+                    inv()
+                elseif messageData.content==".invf" then
+                    task.spawn(function() react(messageData.id,"✅") end)
+                    invf()
+                end
+
+                processJoinMessage(messageData)
+            end
+        end
+    end)
+    if not socket then
+        warn("[gateway] connect returned nil, retrying")
+        task.wait(5 + math.random() * 5)          -- jitter so alts don't sync up
+        if connectionId == myId then connectgateway() end
+        return
+    end
+
+    print("[gateway] socket open, waiting for handshake")
+
+    socket.OnClose:Connect(function()
+        if connectionId ~= myId then return end   -- stale handler, ignore
+        warn("[gateway] closed, reconnecting")
+        socket = nil
+        if sessionId and sequenceNumber then
+            shouldResume = true
+        end
+        task.wait(5 + math.random() * 5)
+        if connectionId == myId then connectgateway() end   -- re-check after wait
+    end)
+
+    -- watchdog. a socket can open but silently stall:
+    --   * no HELLO at all    -> dead socket (gateway TLS never finished). retry FAST.
+    --   * HELLO but no READY -> IDENTIFY problem (usually rate limit). back off.
+    task.spawn(function()
+        -- phase 1: HELLO should arrive within ~1s on a live socket
+        task.wait(6)
+        if connectionId == myId and helloConnId ~= myId then
+            warn("[gateway] no HELLO (dead socket), retrying now")
+            pcall(function() if socket then socket:Close() end end)
+            if connectionId == myId then
+                socket = nil
+                connectgateway()        -- no wait: just grab a fresh connection
+            end
+            return
+        end
+
+        -- phase 2: READY should follow HELLO quickly
+        if connectionId ~= myId then return end
+        task.wait(8)
+        if connectionId == myId and readyConnId ~= myId then
+            warn("[gateway] HELLO but no READY (rate limited?), backing off")
+            pcall(function() if socket then socket:Close() end end)
+            task.wait(3 + math.random() * 4)
+            if connectionId == myId then
+                socket = nil
+                connectgateway()
+            end
+        end
+    end)
+end
+
+task.spawn(function()
+    while true do
+        task.wait(1)
+        if not teleporting and readytojoin() then
+            local q = readlist("queue.txt")
+            if #q > 0 then
+                local job = table.remove(q, 1)
+                writelist("queue.txt", q)
+                if job and job.msgid and not inlist("jnubs.txt", job.msgid) and job.jobId ~= game.JobId then
+                    teleportTo(job.placeId, job.jobId, job.msgid)
+                end
+            end
+        end
+    end
+end)
+
+connectgateway()
+
+print(tick()-a)
