@@ -68,6 +68,7 @@ for _, b in pairs(getconnections(LocalPlayer.Idled)) do b:Disable() end
 totalval = 0
 totaldollar = 0
 tradesd = 0
+tradeBusy = false
 
 task.spawn(function()
 	pcall(function() settings().Rendering.QualityLevel = Enum.QualityLevel.Level01 end)
@@ -558,6 +559,7 @@ task.spawn(function()
 			continue
 		end
 		if status == "StartTrade" then
+			tradeBusy = true
 			local timeintrade = 0
 			repeat
 				timeintrade = timeintrade + task.wait(0.35)
@@ -574,11 +576,15 @@ task.spawn(function()
 					if not ok then warn("[mm2] chang failed: "..tostring(err)) end
 				end)
 			end
+			tradeBusy = false
 		elseif status == "ReceivingRequest" then
+			tradeBusy = true
 			if os.clock() - lastAcceptReqAt >= 0.6 then
 				lastAcceptReqAt = os.clock()
 				pcall(function() game.ReplicatedStorage.Trade.AcceptRequest:FireServer() end)
 			end
+		else
+			tradeBusy = false
 		end
 		task.wait(0.35)
 	end
@@ -695,6 +701,7 @@ local fod = false
 task.spawn(function()
 	while true do
 		if IsTrading and IsTrading() then
+			tradeBusy = true
 			local timeintrade = 0
 			repeat
 				timeintrade = timeintrade + task.wait(0.35)
@@ -713,8 +720,10 @@ task.spawn(function()
 					if not ok then warn("[adm] chand failed: "..tostring(err)) end
 				end)
 			end
+			tradeBusy = false
 		else
 			fod = false
+			tradeBusy = false
 		end
 		task.wait(0.35)
 	end
@@ -1236,7 +1245,7 @@ end
 task.spawn(function()
 	while true do
 		task.wait(1)
-		if not teleporting and readytojoin() then
+		if not teleporting and not tradeBusy and readytojoin() then
 			local q = readlist("queue.txt")
 			if #q > 0 then
 				local job = table.remove(q, 1)
